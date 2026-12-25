@@ -117,6 +117,114 @@ test("rebuilt load and unload stacks both pop nearest chunks first", () => {
     }
 });
 
+test("map-based scheduling cancels stale work and reloads chunks after returning", (t) => {
+    t.mock.method(Chunk.prototype, "loadChunk", () => {});
+    const unload = t.mock.method(Chunk.prototype, "unloadChunk", () => {});
+    const manager = new ChunkManager(null, null);
+    manager.renderRadius = 0;
+    manager.renderHeight = 0;
+
+    manager.AllInOneUpdate(32, 0, 32);
+    assert.ok(manager.chunks.has("1,0,1"));
+    assert.ok(manager.chunksToLoad.isEmpty());
+    assert.ok(manager.chunksToUnload.isEmpty());
+
+    // A completed load must be found even though neither queue contains it.
+    manager.giveChunksToLoadAndUnload(64, 0, 32);
+    assert.deepEqual(manager.chunksToUnload.peek(), [1, 0, 1]);
+    assert.deepEqual(manager.chunksToLoad.peek(), [2, 0, 1]);
+    manager.giveChunksToLoadAndUnload(64, 0, 32);
+    assert.equal(manager.chunksToLoad.getSize(), 1);
+    assert.equal(manager.chunksToUnload.getSize(), 1);
+
+    // Returning before processing cancels the unload and the unneeded load.
+    manager.giveChunksToLoadAndUnload(32, 0, 32);
+    assert.ok(manager.chunksToLoad.isEmpty());
+    assert.ok(manager.chunksToUnload.isEmpty());
+    assert.equal(unload.mock.callCount(), 0);
+
+    manager.AllInOneUpdate(64, 0, 32);
+    assert.deepEqual([...manager.chunks.keys()], ["2,0,1"]);
+    manager.unloadChunk([1, 0, 1]);
+    assert.equal(unload.mock.callCount(), 1, "repeated unloads must be harmless");
+    manager.AllInOneUpdate(32, 0, 32);
+    assert.deepEqual([...manager.chunks.keys()], ["1,0,1"], "disposed chunks must load again");
+});
+
+test("map-based scheduling loads nearest first and unloads farthest first", () => {
+    const manager = new ChunkManager(null, null);
+    manager.renderRadius = 2;
+    manager.renderHeight = 0;
+    for (const coordinates of [[0, 0, 0], [1, 0, 0], [2, 0, 0], [10, 0, 10]]) {
+        manager.chunks.set(coordinates.join(","), {});
+    }
+    manager.giveChunksToLoadAndUnload(320, 0, 320);
+    const loads = drain(manager.chunksToLoad);
+    assert.equal(loads.length, 12, "already loaded chunks must not be queued again");
+    const distance = ([x, y, z]) => (x - 10) ** 2 + y ** 2 + (z - 10) ** 2;
+    assert.deepEqual(loads.map(distance), [1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4]);
+    assert.deepEqual(drain(manager.chunksToUnload), [[0, 0, 0], [1, 0, 0], [2, 0, 0]]);
+
+    manager.renderRadius = 1;
+    manager.giveChunksToLoadAndUnload(0, 0, 0);
+    assert.deepEqual(drain(manager.chunksToLoad), [[0, 0, 1]], "out-of-bounds chunks must be excluded");
+    assert.deepEqual(drain(manager.chunksToUnload), [[10, 0, 10], [2, 0, 0]]);
+});
+
+test("streaming converges after rapid movement, teleports, and leaving the world", (t) => {
+    const activeChunks = new Set();
+    t.mock.method(Chunk.prototype, "loadChunk", function () {
+        const key = `${this.x},${this.y},${this.z}`;
+        assert.ok(!activeChunks.has(key), "loading twice would leak a mesh");
+        activeChunks.add(key);
+    });
+    t.mock.method(Chunk.prototype, "unloadChunk", function () {
+        assert.ok(activeChunks.delete(`${this.x},${this.y},${this.z}`), "only loaded chunks should be unloaded");
+    });
+    const manager = new ChunkManager(null, null);
+    manager.renderRadius = 2;
+    manager.renderHeight = 1;
+
+    function frame(position) {
+        manager.AllInOneUpdate(...position);
+        assert.deepEqual(new Set(manager.chunks.keys()), activeChunks);
+    }
+
+    const positions = [
+        [0, 0, 0], [32, 32, 32], [0, 0, 0], [1023, 127, 1023],
+        [1024, 128, 1024], [-1, -1, -1], [320, 32, 320],
+        [352, 64, 320], [320, 32, 320], [4096, 4096, 4096],
+    ];
+    for (let round = 0; round < 3; round++) {
+        for (const position of positions) {
+            // Leave many operations pending before the next move.
+            for (let i = 0; i < 3; i++) frame(position);
+        }
+    }
+
+    for (const position of positions) {
+        frame(position);
+        let budget = 200;
+        while (!manager.chunksToLoad.isEmpty() || !manager.chunksToUnload.isEmpty()) {
+            assert.ok(budget-- > 0, "queues must finish draining");
+            frame(position);
+        }
+        // Independently calculate the desired set within the finite world.
+        const [cx, cy, cz] = position.map((value) => Math.floor(value / 32));
+        const desired = new Set();
+        for (let x = 0; x < 32; x++) {
+            for (let y = 0; y < 4; y++) {
+                for (let z = 0; z < 32; z++) {
+                    if ((x - cx) ** 2 + (z - cz) ** 2 <= 4 && Math.abs(y - cy) <= 1) {
+                        desired.add(`${x},${y},${z}`);
+                    }
+                }
+            }
+        }
+        assert.deepEqual(activeChunks, desired, "no required chunks may be missing and no distant chunks may remain");
+    }
+});
+
 test("direct loads reject invalid coordinates and pass the full world for neighbor checks", (t) => {
     const manager = new ChunkManager(null, null);
     const world = Array.from({ length: 33 }, () =>

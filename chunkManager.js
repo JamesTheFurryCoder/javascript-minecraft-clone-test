@@ -242,6 +242,52 @@ export class ChunkManager {
         }
     }
 
+    // Rebuild pending work from the desired area and the chunks actually loaded.
+    giveChunksToLoadAndUnload(playerX, playerY, playerZ) {
+        const playerChunkX = Math.floor(playerX / CHUNK_SIZE);
+        const playerChunkY = Math.floor(playerY / CHUNK_SIZE);
+        const playerChunkZ = Math.floor(playerZ / CHUNK_SIZE);
+        const currentCylinderCoordinates = this.generateCylinderCoordinates(
+            this.renderRadius, this.renderHeight, playerChunkX, playerChunkY, playerChunkZ
+        ).filter((coordinates) => this.isChunkInBounds(coordinates));
+        const desiredChunks = new Set(currentCylinderCoordinates.map((coordinates) => coordinates.join(",")));
+        const temporaryChunksToLoad = currentCylinderCoordinates.filter(
+            (coordinates) => !this.chunks.has(coordinates.join(","))
+        );
+        const temporaryChunksToUnload = [];
+
+        // Completed loads are no longer in either stack, so inspect the map.
+        for (const key of this.chunks.keys()) {
+            if (!desiredChunks.has(key)) {
+                temporaryChunksToUnload.push(key.split(",").map(Number));
+            }
+        }
+
+        // Discard stale work: returning to an area cancels its pending unloads,
+        // and leaving an area cancels loads that have not run yet.
+        while (!this.chunksToLoad.isEmpty()) {
+            this.chunksToLoad.pop();
+        }
+        while (!this.chunksToUnload.isEmpty()) {
+            this.chunksToUnload.pop();
+        }
+
+        // Stacks pop the last item pushed: load nearest and unload farthest.
+        const distanceSquared = ([x, y, z]) =>
+            (x - playerChunkX) ** 2 + (y - playerChunkY) ** 2 + (z - playerChunkZ) ** 2;
+        const farthestFirst = (a, b) => distanceSquared(b) - distanceSquared(a);
+        const closestFirst = (a, b) => distanceSquared(a) - distanceSquared(b);
+        temporaryChunksToLoad.sort(farthestFirst);
+        temporaryChunksToUnload.sort(closestFirst);
+
+        for (const coordinates of temporaryChunksToLoad) {
+            this.chunksToLoad.push(coordinates);
+        }
+        for (const coordinates of temporaryChunksToUnload) {
+            this.chunksToUnload.push(coordinates);
+        }
+    }
+
     constantPlayerPositionCheckAndUpdate(playerX, playerY, playerZ) {
         // Check if the player has moved to a new chunk
         const playerChunkX = Math.floor(playerX / CHUNK_SIZE);
@@ -253,7 +299,8 @@ export class ChunkManager {
             this.lastPlayerChunkY = playerChunkY;
             this.lastPlayerChunkZ = playerChunkZ;
             // Update the chunks to load and unload based on the new player position
-            this.updateChunksToLoadAndUnload(playerX, playerY, playerZ);
+            //this.updateChunksToLoadAndUnload(playerX, playerY, playerZ);
+            this.giveChunksToLoadAndUnload(playerX, playerY, playerZ);
         }
     }
 
@@ -263,12 +310,9 @@ export class ChunkManager {
         }
         const [chunkX, chunkY, chunkZ] = chunkCoordinates;
         const chunkKey = `${chunkX},${chunkY},${chunkZ}`;
-        /*
         if(this.chunks.has(chunkKey)) {
-            console.log(`Chunk at ${chunkKey} is already loaded.`);
             return;
         }
-        */
         // Pass the full world so neighbor checks can cross chunk boundaries.
         const chunk = new Chunk(chunkX, chunkY, chunkZ);
         chunk.loadChunk(worldArray3D, this.scene);
@@ -285,7 +329,7 @@ export class ChunkManager {
         }
         const getchunk = this.chunks.get(chunkKey);
         getchunk.unloadChunk(this.scene);
-        //this.chunks.delete(chunkKey);
+        this.chunks.delete(chunkKey);
         //console.log(`Unloaded chunk at ${chunkKey}`);
     }
 
